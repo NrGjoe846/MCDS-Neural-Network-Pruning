@@ -15,7 +15,9 @@ env/
 # Data & checkpoints
 data/
 checkpoints/
-results/
+
+# Results — tracked for Streamlit Cloud deployment
+# results/
 
 # IDE
 .vscode/
