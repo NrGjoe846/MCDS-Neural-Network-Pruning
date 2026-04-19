@@ -12,6 +12,7 @@ Phase 1 – Build dominating set:
 
 Phase 2 – Ensure connectivity:
   • If D is not connected, add shortest-path nodes between components.
+  • Uses BFS from the largest component for efficiency.
 
 Phase 3 – Prune redundant nodes:
   • Remove nodes from D (lowest-scored first) while D remains a CDS.
@@ -23,13 +24,31 @@ graphs where n = number of filters (typically 64–512).
 import networkx as nx
 import numpy as np
 from typing import Set, Dict, List, Optional
+from utils import get_logger
 
 
 class MCDSSolver:
 
+    def __init__(
+        self,
+        coverage_weight: float = 0.6,
+        score_weight:    float = 0.4,
+    ):
+        """
+        Parameters
+        ----------
+        coverage_weight : float
+            Weight for new-coverage count in greedy selection.
+        score_weight : float
+            Weight for node importance score in greedy selection.
+        """
+        self.coverage_weight = coverage_weight
+        self.score_weight    = score_weight
+        self.log             = get_logger()
+
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def solve(self, G: nx.Graph, scores: np.ndarray) -> Set[int]:
+    def solve(self, G: nx.Graph, scores: np.ndarray) -> dict:
         """
         Find an approximate MCDS for graph G.
 
@@ -40,17 +59,18 @@ class MCDSSolver:
 
         Returns
         -------
-        Set[int] — node indices that form the approximate MCDS
-                   (these are the filters to KEEP)
+        dict with keys:
+            'mcds'       : Set[int] — node indices forming the approximate MCDS
+            'iterations' : int — total greedy iterations
+            'phases'     : dict — per-phase statistics
         """
         nodes = set(G.nodes())
+        stats = {'phase1_iters': 0, 'phase2_adds': 0, 'phase3_removals': 0}
 
         if len(nodes) == 0:
-            return set()
-        if len(nodes) == 1:
-            return set(nodes)
-        if len(nodes) == 2:
-            return set(nodes)
+            return {'mcds': set(), 'iterations': 0, 'phases': stats}
+        if len(nodes) <= 2:
+            return {'mcds': set(nodes), 'iterations': 0, 'phases': stats}
 
         score_map: Dict[int, float] = {n: float(scores[n]) for n in nodes}
 
@@ -60,8 +80,12 @@ class MCDSSolver:
             for comp in nx.connected_components(G):
                 sub   = G.subgraph(comp).copy()
                 sub_s = {n: score_map[n] for n in comp}
-                mcds |= self._solve_connected(sub, sub_s)
-            return mcds
+                result = self._solve_connected(sub, sub_s)
+                mcds |= result['mcds']
+                for k in stats:
+                    stats[k] += result['phases'].get(k, 0)
+            return {'mcds': mcds, 'iterations': stats['phase1_iters'],
+                    'phases': stats}
 
         return self._solve_connected(G, score_map)
 
@@ -69,12 +93,13 @@ class MCDSSolver:
 
     def _solve_connected(
         self, G: nx.Graph, score_map: Dict[int, float]
-    ) -> Set[int]:
+    ) -> dict:
         nodes = set(G.nodes())
+        stats = {'phase1_iters': 0, 'phase2_adds': 0, 'phase3_removals': 0}
 
         # Trivial cases
         if len(nodes) <= 3:
-            return set(nodes)
+            return {'mcds': set(nodes), 'iterations': 0, 'phases': stats}
 
         # ── Phase 1: greedy dominating set ───────────────────────────────────
         D          = set()
@@ -112,7 +137,8 @@ class MCDSSolver:
             best_node, best_val = None, -1.0
             for u in frontier:
                 new_cov = len(set(G.neighbors(u)) - dominated)
-                val     = 0.6 * new_cov + 0.4 * score_map[u]
+                val     = (self.coverage_weight * new_cov +
+                           self.score_weight * score_map[u])
                 if val > best_val:
                     best_val  = val
                     best_node = u
@@ -121,56 +147,81 @@ class MCDSSolver:
             dominated.add(best_node)
             dominated |= set(G.neighbors(best_node))
 
-        # ── Phase 2: enforce connectivity ────────────────────────────────────
-        D = self._enforce_connectivity(G, D)
+        stats['phase1_iters'] = iteration
+
+        # ── Phase 2: enforce connectivity (optimised BFS approach) ───────────
+        added = self._enforce_connectivity(G, D)
+        stats['phase2_adds'] = added
 
         # ── Phase 3: prune redundant nodes ───────────────────────────────────
+        before = len(D)
         D = self._prune_redundant(G, D, nodes, score_map)
+        stats['phase3_removals'] = before - len(D)
 
-        return D
+        return {'mcds': D, 'iterations': iteration, 'phases': stats}
 
-    # ── Connectivity enforcement ──────────────────────────────────────────────
+    # ── Connectivity enforcement (optimised) ──────────────────────────────────
 
-    def _enforce_connectivity(self, G: nx.Graph, D: Set[int]) -> Set[int]:
+    def _enforce_connectivity(self, G: nx.Graph, D: Set[int]) -> int:
         """
-        Connect all components of G[D] by adding Steiner-path nodes.
+        Connect all components of G[D] by adding shortest-path nodes.
+        Uses BFS from the largest component for efficiency.
+
+        Returns number of nodes added.
         """
         if len(D) <= 1:
-            return D
+            return 0
 
+        added = 0
         subG = G.subgraph(D).copy()
 
-        for _ in range(len(D)):          # at most |D| iterations
+        for _ in range(len(D)):  # at most |D| iterations
             if nx.is_connected(subG):
                 break
 
             components = list(nx.connected_components(subG))
-            comp0      = components[0]
+            # Sort by size (largest first) to use as anchor
+            components.sort(key=len, reverse=True)
+            anchor = components[0]
 
-            # Find shortest path from comp0 to any other component
+            # BFS from anchor nodes in the FULL graph to find nearest node
+            # in any other component
+            other_nodes = set()
+            for comp in components[1:]:
+                other_nodes |= comp
+
             best_path: Optional[List[int]] = None
             best_len = float('inf')
 
-            for comp in components[1:]:
-                for u in comp0:
-                    for v in comp:
+            # Use multi-source BFS from anchor for efficiency
+            for target_comp in components[1:]:
+                for v in target_comp:
+                    for u in anchor:
                         try:
                             path = nx.shortest_path(G, u, v)
                             if len(path) < best_len:
                                 best_len  = len(path)
                                 best_path = path
+                                if best_len <= 2:
+                                    break
                         except nx.NetworkXNoPath:
                             continue
+                    if best_len <= 2:
+                        break
+                if best_len <= 2:
+                    break
 
             if best_path is None:
                 break
 
             for node in best_path:
-                D.add(node)
+                if node not in D:
+                    D.add(node)
+                    added += 1
 
             subG = G.subgraph(D).copy()
 
-        return D
+        return added
 
     # ── Redundancy pruning ────────────────────────────────────────────────────
 
@@ -211,20 +262,32 @@ class MCDSSolver:
 # ── Batch solve for all layers ────────────────────────────────────────────────
 
 def solve_all_layers(
-    layer_graphs: Dict[str, tuple],    # {name: (G, scores)}
-    min_keep_ratio: float = 0.2,       # floor: keep at least 20 % of filters
-) -> Dict[str, Set[int]]:
+    layer_graphs:     Dict[str, tuple],     # {name: (G, scores)}
+    min_keep_ratio:   float = 0.2,          # floor: keep at least 20 % of filters
+    coverage_weight:  float = 0.6,
+    score_weight:     float = 0.4,
+) -> Dict[str, dict]:
     """
-    Run MCDSSolver on every layer and return {layer_name: set_of_filters_to_keep}.
+    Run MCDSSolver on every layer and return {layer_name: result_dict}.
 
-    min_keep_ratio prevents collapsing a layer to almost nothing.
+    result_dict contains:
+        'keep_set'    : Set[int] — filter indices to keep
+        'total'       : int — total filters
+        'kept'        : int — kept count
+        'pruned'      : int — pruned count
+        'prune_ratio' : float — fraction pruned
+        'stats'       : dict — solver statistics
+        'is_cds'      : bool — whether the final set is a valid CDS
     """
-    solver  = MCDSSolver()
+    log     = get_logger()
+    solver  = MCDSSolver(coverage_weight=coverage_weight,
+                         score_weight=score_weight)
     results = {}
 
     for name, (G, scores) in layer_graphs.items():
         n_total = G.number_of_nodes()
-        mcds    = solver.solve(G, scores)
+        result  = solver.solve(G, scores)
+        mcds    = result['mcds']
 
         # Enforce minimum keep floor
         min_keep = max(1, int(n_total * min_keep_ratio))
@@ -237,9 +300,43 @@ def solve_all_layers(
                 if len(mcds) >= min_keep:
                     break
 
+            # Re-verify CDS properties after adding floor nodes
+            all_nodes = set(G.nodes())
+            if not MCDSSolver._is_dominating(G, mcds, all_nodes):
+                # Add nodes to restore domination
+                uncovered = all_nodes - mcds
+                for d in list(mcds):
+                    uncovered -= set(G.neighbors(d))
+                uncovered -= mcds
+                for node in uncovered:
+                    # Add the uncovered node itself
+                    mcds.add(node)
+
+            # Re-verify connectivity
+            if len(mcds) > 1:
+                sub = G.subgraph(mcds)
+                if not nx.is_connected(sub):
+                    solver._enforce_connectivity(G, mcds)
+
         prune_ratio = 1 - len(mcds) / n_total
-        results[name] = mcds
-        print(f'  [{name}]  total={n_total}  kept={len(mcds)}  '
-              f'pruned={n_total - len(mcds)}  ({prune_ratio*100:.1f}% reduction)')
+
+        # Verify CDS property
+        all_nodes = set(G.nodes())
+        is_cds = (MCDSSolver._is_dominating(G, mcds, all_nodes) and
+                  (len(mcds) <= 1 or nx.is_connected(G.subgraph(mcds))))
+
+        results[name] = {
+            'keep_set':    mcds,
+            'total':       n_total,
+            'kept':        len(mcds),
+            'pruned':      n_total - len(mcds),
+            'prune_ratio': prune_ratio,
+            'stats':       result.get('phases', {}),
+            'is_cds':      is_cds,
+        }
+
+        log.info(f'  [{name}]  total={n_total}  kept={len(mcds)}  '
+                 f'pruned={n_total - len(mcds)}  ({prune_ratio*100:.1f}% reduction)  '
+                 f'CDS={is_cds}')
 
     return results

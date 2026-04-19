@@ -4,13 +4,15 @@ Trainer
 Handles two training modes:
 
 1. Baseline training  — trains the original (dense) ResNet-50 from scratch
-                        on CIFAR-10 using SGD with cosine LR decay.
+                        on CIFAR-10 using SGD with multi-step LR decay.
 
 2. KD fine-tuning     — fine-tunes the pruned student using knowledge
                         distillation from the frozen teacher (original model).
 
    Loss = α · KL(student_soft || teacher_soft) · T²
         + (1-α) · CrossEntropy(student, hard_labels)
+
+Both modes return a training history dict for dashboard visualization.
 """
 
 import os
@@ -21,6 +23,8 @@ import torch.optim as optim
 import torch.nn.functional as F
 from tqdm import tqdm
 
+from utils import get_logger
+
 
 class Trainer:
 
@@ -28,11 +32,20 @@ class Trainer:
         self.model  = model
         self.device = device
         self.cfg    = cfg
+        self.log    = get_logger()
 
     # ── Baseline training ─────────────────────────────────────────────────────
 
-    def train_baseline(self, train_loader, val_loader) -> float:
-        """Train from scratch; returns best validation accuracy."""
+    def train_baseline(self, train_loader, val_loader) -> dict:
+        """
+        Train from scratch.
+
+        Returns
+        -------
+        dict with keys:
+            'best_acc' : float
+            'history'  : dict with 'train_loss', 'train_acc', 'val_loss', 'val_acc'
+        """
         criterion = nn.CrossEntropyLoss()
         optimizer = optim.SGD(
             self.model.parameters(),
@@ -48,11 +61,18 @@ class Trainer:
 
         best_acc   = 0.0
         best_state = None
+        history    = {'train_loss': [], 'train_acc': [], 'val_loss': [], 'val_acc': []}
 
         for epoch in range(1, self.cfg.EPOCHS + 1):
-            tr_loss, tr_acc = self._train_epoch(train_loader, optimizer, criterion)
+            tr_loss, tr_acc = self._train_epoch(train_loader, optimizer, criterion,
+                                                desc=f'Epoch {epoch}/{self.cfg.EPOCHS}')
             vl_loss, vl_acc = self._eval(val_loader, criterion)
             scheduler.step()
+
+            history['train_loss'].append(tr_loss)
+            history['train_acc'].append(tr_acc)
+            history['val_loss'].append(vl_loss)
+            history['val_acc'].append(vl_acc)
 
             if vl_acc > best_acc:
                 best_acc   = vl_acc
@@ -61,14 +81,15 @@ class Trainer:
                            os.path.join(self.cfg.CHECKPOINT_DIR, 'baseline_best.pth'))
 
             if epoch % 10 == 0:
-                print(f'Epoch {epoch:3d}/{self.cfg.EPOCHS}  '
-                      f'Train {tr_acc:.2f}%  Val {vl_acc:.2f}%  '
-                      f'(best {best_acc:.2f}%)')
+                self.log.info(f'Epoch {epoch:3d}/{self.cfg.EPOCHS}  '
+                              f'Train {tr_acc:.2f}%  Val {vl_acc:.2f}%  '
+                              f'(best {best_acc:.2f}%)')
 
         # Restore best weights
         self.model.load_state_dict(best_state)
-        print(f'\nBaseline training complete. Best val acc: {best_acc:.2f}%')
-        return best_acc
+        self.log.info(f'Baseline training complete. Best val acc: {best_acc:.2f}%')
+
+        return {'best_acc': best_acc, 'history': history}
 
     # ── KD fine-tuning ────────────────────────────────────────────────────────
 
@@ -77,10 +98,15 @@ class Trainer:
         teacher_model: nn.Module,
         train_loader,
         val_loader,
-    ) -> float:
+    ) -> dict:
         """
         Fine-tune self.model (student) using the frozen teacher.
-        Returns best validation accuracy.
+
+        Returns
+        -------
+        dict with keys:
+            'best_acc' : float
+            'history'  : dict with 'train_loss', 'train_acc', 'val_loss', 'val_acc'
         """
         teacher_model.eval()
         for p in teacher_model.parameters():
@@ -101,12 +127,17 @@ class Trainer:
         alpha      = self.cfg.KD_ALPHA
         best_acc   = 0.0
         best_state = None
+        history    = {'train_loss': [], 'train_acc': [], 'val_loss': [], 'val_acc': []}
 
         for epoch in range(1, self.cfg.FINETUNE_EPOCHS + 1):
             self.model.train()
             total_loss = correct = total = 0
 
-            for inputs, targets in train_loader:
+            pbar = tqdm(train_loader,
+                        desc=f'Finetune {epoch}/{self.cfg.FINETUNE_EPOCHS}',
+                        leave=False)
+
+            for inputs, targets in pbar:
                 inputs, targets = inputs.to(self.device), targets.to(self.device)
                 optimizer.zero_grad()
 
@@ -132,8 +163,18 @@ class Trainer:
                 correct    += pred.eq(targets).sum().item()
                 total      += inputs.size(0)
 
+                pbar.set_postfix(loss=f'{loss.item():.4f}',
+                                 acc=f'{100*correct/total:.1f}%')
+
             scheduler.step()
             vl_loss, vl_acc = self._eval(val_loader, criterion_ce)
+            tr_acc  = 100.0 * correct / total
+            tr_loss = total_loss / total
+
+            history['train_loss'].append(tr_loss)
+            history['train_acc'].append(tr_acc)
+            history['val_loss'].append(vl_loss)
+            history['val_acc'].append(vl_acc)
 
             if vl_acc > best_acc:
                 best_acc   = vl_acc
@@ -142,22 +183,23 @@ class Trainer:
                            os.path.join(self.cfg.CHECKPOINT_DIR, 'pruned_best.pth'))
 
             if epoch % 5 == 0:
-                tr_acc = 100.0 * correct / total
-                print(f'Finetune {epoch:3d}/{self.cfg.FINETUNE_EPOCHS}  '
-                      f'Train {tr_acc:.2f}%  Val {vl_acc:.2f}%  '
-                      f'(best {best_acc:.2f}%)')
+                self.log.info(f'Finetune {epoch:3d}/{self.cfg.FINETUNE_EPOCHS}  '
+                              f'Train {tr_acc:.2f}%  Val {vl_acc:.2f}%  '
+                              f'(best {best_acc:.2f}%)')
 
         self.model.load_state_dict(best_state)
-        print(f'\nFine-tuning complete. Best val acc: {best_acc:.2f}%')
-        return best_acc
+        self.log.info(f'Fine-tuning complete. Best val acc: {best_acc:.2f}%')
+
+        return {'best_acc': best_acc, 'history': history}
 
     # ── Shared helpers ────────────────────────────────────────────────────────
 
-    def _train_epoch(self, loader, optimizer, criterion):
+    def _train_epoch(self, loader, optimizer, criterion, desc='Training'):
         self.model.train()
         total_loss = correct = total = 0
 
-        for inputs, targets in loader:
+        pbar = tqdm(loader, desc=desc, leave=False)
+        for inputs, targets in pbar:
             inputs, targets = inputs.to(self.device), targets.to(self.device)
             optimizer.zero_grad()
             outputs = self.model(inputs)
@@ -169,6 +211,9 @@ class Trainer:
             _, pred     = outputs.max(1)
             correct    += pred.eq(targets).sum().item()
             total      += inputs.size(0)
+
+            pbar.set_postfix(loss=f'{loss.item():.4f}',
+                             acc=f'{100*correct/total:.1f}%')
 
         return total_loss / total, 100.0 * correct / total
 

@@ -18,11 +18,14 @@ import torch
 import torch.nn as nn
 from typing import Dict, Set, Optional, List
 
+from utils import get_logger
+
 
 class MCDSPruner:
 
     def __init__(self, model: nn.Module):
         self.model = model
+        self.log   = get_logger()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -40,6 +43,7 @@ class MCDSPruner:
         pruned_model : nn.Module — structurally smaller copy
         """
         pruned = copy.deepcopy(self.model)
+        prune_details = []
 
         for name, keep_indices in layer_masks.items():
             keep_idx = sorted(keep_indices)
@@ -47,8 +51,10 @@ class MCDSPruner:
             # 1. Get the conv2 module
             conv2 = _get_module(pruned, name)
             if conv2 is None:
-                print(f'  [WARN] Module {name} not found – skipping.')
+                self.log.warning(f'Module {name} not found – skipping.')
                 continue
+
+            n_orig = conv2.out_channels
 
             # 2. Prune conv2 output channels
             new_conv2 = _prune_conv_out(conv2, keep_idx)
@@ -66,8 +72,20 @@ class MCDSPruner:
             if conv3 is not None:
                 _set_module(pruned, conv3_name, _prune_conv_in(conv3, keep_idx))
 
-            n_orig = conv2.out_channels
-            print(f'  [{name}]  {n_orig} → {len(keep_idx)} output channels')
+            prune_details.append({
+                'layer':    name,
+                'original': n_orig,
+                'kept':     len(keep_idx),
+                'ratio':    1.0 - len(keep_idx) / n_orig,
+            })
+            self.log.info(f'  [{name}]  {n_orig} → {len(keep_idx)} output channels '
+                          f'({(1 - len(keep_idx)/n_orig)*100:.1f}% pruned)')
+
+        # Summary
+        total_orig = sum(d['original'] for d in prune_details)
+        total_kept = sum(d['kept']     for d in prune_details)
+        self.log.info(f'  Total: {total_orig} → {total_kept} channels across '
+                      f'{len(prune_details)} layers')
 
         return pruned
 
