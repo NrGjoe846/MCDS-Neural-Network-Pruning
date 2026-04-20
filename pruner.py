@@ -47,6 +47,9 @@ class MCDSPruner:
 
         for name, keep_indices in layer_masks.items():
             keep_idx = sorted(keep_indices)
+            if not keep_idx:
+                self.log.warning(f'Empty keep-set for {name}; forcing channel 0 to keep model valid.')
+                keep_idx = [0]
 
             # 1. Get the conv2 module
             conv2 = _get_module(pruned, name)

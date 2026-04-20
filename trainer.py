@@ -60,7 +60,8 @@ class Trainer:
         )
 
         best_acc   = 0.0
-        best_state = None
+        # Keep a valid fallback even if validation accuracy never exceeds 0.0
+        best_state = copy.deepcopy(self.model.state_dict())
         history    = {'train_loss': [], 'train_acc': [], 'val_loss': [], 'val_acc': []}
 
         for epoch in range(1, self.cfg.EPOCHS + 1):
@@ -74,7 +75,7 @@ class Trainer:
             history['val_loss'].append(vl_loss)
             history['val_acc'].append(vl_acc)
 
-            if vl_acc > best_acc:
+            if vl_acc >= best_acc:
                 best_acc   = vl_acc
                 best_state = copy.deepcopy(self.model.state_dict())
                 torch.save(best_state,
@@ -126,7 +127,8 @@ class Trainer:
         T          = self.cfg.KD_TEMPERATURE
         alpha      = self.cfg.KD_ALPHA
         best_acc   = 0.0
-        best_state = None
+        # Keep a valid fallback even if validation accuracy never exceeds 0.0
+        best_state = copy.deepcopy(self.model.state_dict())
         history    = {'train_loss': [], 'train_acc': [], 'val_loss': [], 'val_acc': []}
 
         for epoch in range(1, self.cfg.FINETUNE_EPOCHS + 1):
@@ -176,7 +178,7 @@ class Trainer:
             history['val_loss'].append(vl_loss)
             history['val_acc'].append(vl_acc)
 
-            if vl_acc > best_acc:
+            if vl_acc >= best_acc:
                 best_acc   = vl_acc
                 best_state = copy.deepcopy(self.model.state_dict())
                 torch.save(best_state,
